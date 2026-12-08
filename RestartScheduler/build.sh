@@ -11,12 +11,15 @@ mkdir -p "$bundle/Contents/MacOS" "$bundle/Contents/Library/LaunchAgents" "$bund
 cp "$source_dir/Info.plist" "$bundle/Contents/Info.plist"
 cp "$source_dir/local.restart-scheduler.restore.plist" "$bundle/Contents/Library/LaunchAgents/"
 cp "$source_dir/local.restart-scheduler.login.plist" "$bundle/Contents/Library/LaunchAgents/"
-cp "$source_dir/AppIcon.png" "$bundle/Contents/Resources/"
+app_icon="$bundle/Contents/Resources/AppIcon.png"
+# Trim the artwork's transparent margin to match the visible size of adjacent Dock icons.
+/usr/bin/sips -c 990 990 "$source_dir/AppIcon.png" --out "$build_dir/AppIcon-cropped.png" >/dev/null
+/usr/bin/sips -z 1024 1024 "$build_dir/AppIcon-cropped.png" --out "$app_icon" >/dev/null
 
 for size in 16 32 128 256 512; do
-    /usr/bin/sips -z "$size" "$size" "$source_dir/AppIcon.png" \
+    /usr/bin/sips -z "$size" "$size" "$app_icon" \
         --out "$iconset/icon_${size}x${size}.png" >/dev/null
-    /usr/bin/sips -z "$((size * 2))" "$((size * 2))" "$source_dir/AppIcon.png" \
+    /usr/bin/sips -z "$((size * 2))" "$((size * 2))" "$app_icon" \
         --out "$iconset/icon_${size}x${size}@2x.png" >/dev/null
 done
 /usr/bin/iconutil -c icns "$iconset" -o "$bundle/Contents/Resources/AppIcon.icns"
