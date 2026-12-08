@@ -62,10 +62,15 @@ enum LoginStartup {
 }
 
 @MainActor
-final class RestartApplicationController: NSObject, NSApplicationDelegate {
+final class RestartApplicationController: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private let menuOnly: Bool
+    private let model = ScheduleModel()
     private var statusItem: NSStatusItem?
     private var scheduleWindow: NSWindow?
+    private let nextRestartItem = NSMenuItem()
+    private let scheduleActionItem = NSMenuItem()
+    private let intervalUpdateItem = NSMenuItem()
+    private let scheduleMessageItem = NSMenuItem()
 
     init(menuOnly: Bool) {
         self.menuOnly = menuOnly
@@ -77,6 +82,7 @@ final class RestartApplicationController: NSObject, NSApplicationDelegate {
         DispatchQueue.main.async { [self] in
             installStatusItem()
             if !menuOnly { showSchedule() }
+            if menuOnly { Task { await model.refresh() } }
         }
     }
 
@@ -123,6 +129,20 @@ final class RestartApplicationController: NSObject, NSApplicationDelegate {
         item.button?.setAccessibilityLabel("定时重启菜单")
 
         let menu = NSMenu()
+        menu.delegate = self
+        menu.autoenablesItems = false
+        nextRestartItem.isEnabled = false
+        scheduleMessageItem.isEnabled = false
+        scheduleActionItem.target = self
+        scheduleActionItem.action = #selector(toggleSchedule)
+        menu.addItem(nextRestartItem)
+        menu.addItem(scheduleActionItem)
+        intervalUpdateItem.title = "更新旧版间隔计划…"
+        intervalUpdateItem.target = self
+        intervalUpdateItem.action = #selector(updateIntervalSchedule)
+        menu.addItem(intervalUpdateItem)
+        menu.addItem(scheduleMessageItem)
+        menu.addItem(.separator())
         let open = NSMenuItem(title: "打开定时重启…", action: #selector(showSchedule), keyEquivalent: "")
         open.target = self
         menu.addItem(open)
@@ -133,11 +153,58 @@ final class RestartApplicationController: NSObject, NSApplicationDelegate {
         item.menu = menu
         item.isVisible = true
         statusItem = item
+        updateScheduleMenu()
+    }
+
+    func menuWillOpen(_ menu: NSMenu) {
+        updateScheduleMenu()
+        Task {
+            await model.refresh()
+            updateScheduleMenu()
+        }
+    }
+
+    private func updateScheduleMenu() {
+        let message = model.message ?? model.system?.conflict
+        if model.system == nil {
+            nextRestartItem.title = message == nil ? "正在读取重启计划…" : "下次重启时间不可用"
+        } else if let next = model.nextRestart() {
+            let formatter = DateFormatter()
+            formatter.locale = Locale(identifier: "zh_CN")
+            formatter.dateFormat = "M月d日 EEEE HH:mm"
+            if !Calendar.current.isDate(next, equalTo: .now, toGranularity: .year) {
+                formatter.dateFormat = "yyyy年M月d日 EEEE HH:mm"
+            }
+            nextRestartItem.title = "下次重启 · \(formatter.string(from: next))"
+        } else {
+            nextRestartItem.title = model.enabled ? "暂无可显示的重启时间" : "自动重启未开启"
+        }
+        scheduleActionItem.title = model.enabled ? "关闭自动重启" : "开启自动重启"
+        scheduleActionItem.isEnabled = model.canChangeSchedule
+        intervalUpdateItem.isHidden = model.interval?.usesCurrentWorker != false
+        intervalUpdateItem.isEnabled = !model.busy
+        scheduleMessageItem.title = message.map { String($0.prefix(65)) } ?? ""
+        scheduleMessageItem.isHidden = message == nil
+    }
+
+    @objc private func toggleSchedule() {
+        Task {
+            guard model.canChangeSchedule else { return }
+            await model.setEnabled(!model.enabled)
+            updateScheduleMenu()
+        }
+    }
+
+    @objc private func updateIntervalSchedule() {
+        Task {
+            await model.updateIntervalSchedule()
+            updateScheduleMenu()
+        }
     }
 
     @objc private func showSchedule() {
         if scheduleWindow == nil {
-            let content = NSHostingController(rootView: ScheduleView())
+            let content = NSHostingController(rootView: ScheduleView(model: model))
             let window = NSWindow(contentViewController: content)
             window.title = "定时重启"
             window.styleMask = [.titled, .closable, .miniaturizable]
@@ -163,7 +230,9 @@ final class ScheduleModel: ObservableObject {
     @Published var days: RepeatDays {
         didSet { UserDefaults.standard.set(days.rawValue, forKey: "selectedDays") }
     }
-    @Published var intervalMode = false
+    @Published var intervalMode: Bool {
+        didSet { UserDefaults.standard.set(intervalMode, forKey: "intervalMode") }
+    }
     @Published var intervalDays: Int {
         didSet { UserDefaults.standard.set(intervalDays, forKey: "intervalDays") }
     }
@@ -188,6 +257,7 @@ final class ScheduleModel: ObservableObject {
 
     init() {
         let defaults = UserDefaults.standard
+        intervalMode = defaults.bool(forKey: "intervalMode")
         intervalDays = max(1, min(365, defaults.object(forKey: "intervalDays") as? Int ?? 3))
         wakeFirst = defaults.bool(forKey: "wakeFirst")
         wakeRecords = defaults.data(forKey: "wakeRecords")
@@ -209,6 +279,14 @@ final class ScheduleModel: ObservableObject {
     }
 
     var enabled: Bool { interval != nil || system?.restart == true || ownedWake != nil }
+    var canChangeSchedule: Bool {
+        !busy && system != nil && system?.conflict == nil
+    }
+
+    func nextRestart(after now: Date = .now) -> Date? {
+        system?.nextRestart(after: now, intervalActive: interval != nil)
+    }
+
     var externalWake: Bool { system?.powerOn != nil && ownedWake == nil }
     var selectedWake: PowerEvent? { wakeFirst && !externalWake && !intervalMode ? selectedRule.wake : nil }
     var wakeOption: Bool { wakeFirst && (intervalMode || !externalWake) }
@@ -228,6 +306,10 @@ final class ScheduleModel: ObservableObject {
     private func rememberWakeRecords(_ records: [PowerEvent]) {
         wakeRecords = records
         UserDefaults.standard.set(try? PropertyListEncoder().encode(records), forKey: "wakeRecords")
+    }
+
+    private func planChanged(to state: PowerSchedule, interval stateInterval: IntervalSchedule?) -> Bool {
+        system?.lines != state.lines || system?.powerOn != state.powerOn || interval != stateInterval
     }
 
     private func synchronize(_ state: PowerSchedule, interval stateInterval: IntervalSchedule?,
@@ -262,7 +344,7 @@ final class ScheduleModel: ObservableObject {
             let (state, intervalState) = try await Task.detached {
                 try (SystemSchedule.read(), IntervalSchedule.read())
             }.value
-            let changed = system != state || interval != intervalState
+            let changed = planChanged(to: state, interval: intervalState)
             synchronize(state, interval: intervalState, updateSelection: changed)
             if changed { message = nil }
         } catch {
@@ -321,8 +403,25 @@ final class ScheduleModel: ObservableObject {
         catch let error as CocoaError where error.code == .fileNoSuchFile {}
     }
 
+    func updateIntervalSchedule() async {
+        guard !busy, let current = interval, !current.usesCurrentWorker else { return }
+        busy = true
+        message = nil
+        do {
+            _ = try await Task.detached {
+                try IntervalSchedule.write(current.plan, replacing: current)
+            }.value
+        } catch {
+            message = error.localizedDescription
+        }
+        let updateMessage = message
+        busy = false
+        await refresh()
+        if message == nil { message = updateMessage }
+    }
+
     func setEnabled(_ enabled: Bool) async {
-        guard !busy, let snapshot = system else { return }
+        guard canChangeSchedule, let snapshot = system else { return }
         let intervalSnapshot = interval
         let plan = enabled && intervalMode ? desiredInterval : nil
         let rule = enabled && !intervalMode ? selectedRule : nil
@@ -371,7 +470,7 @@ final class ScheduleModel: ObservableObject {
             let actual = try? await Task.detached { try (SystemSchedule.read(), IntervalSchedule.read()) }.value
             if let (state, stateInterval) = actual {
                 synchronize(state, interval: stateInterval,
-                            updateSelection: snapshot != state || intervalSnapshot != stateInterval)
+                            updateSelection: planChanged(to: state, interval: stateInterval))
             } else {
                 system = nil
                 interval = nil
@@ -383,11 +482,9 @@ final class ScheduleModel: ObservableObject {
 }
 
 struct ScheduleView: View {
-    @StateObject private var model = ScheduleModel()
+    @ObservedObject var model: ScheduleModel
 
-    private var editable: Bool {
-        !model.busy && model.system != nil && model.system?.conflict == nil
-    }
+    private var editable: Bool { model.canChangeSchedule }
 
     private var statusTitle: String {
         if model.enabled { return "已启用" }

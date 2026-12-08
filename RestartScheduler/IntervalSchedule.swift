@@ -54,6 +54,7 @@ struct IntervalSchedule: Equatable, Sendable {
     static let path = "/Library/LaunchDaemons/\(label).plist"
 
     let plan: IntervalPlan
+    let usesCurrentWorker: Bool
     private let fingerprint: String
 
     static func read() throws -> Self? {
@@ -68,13 +69,17 @@ struct IntervalSchedule: Equatable, Sendable {
         else { throw ScheduleError.message("无法识别已安装的间隔计划。") }
         let plan = IntervalPlan(anchor: anchor, days: days, time: time, wake: wake == "1")
         guard plan.valid else { throw ScheduleError.message("间隔计划数据无效。") }
-        return Self(plan: plan, fingerprint: SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined())
+        return Self(plan: plan,
+                    usesCurrentWorker: plist["ProgramArguments"] as? [String] == ["/bin/sh", "-c", worker],
+                    fingerprint: SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined())
     }
 
     static func write(_ plan: IntervalPlan?, replacing current: Self?) throws -> Self? {
         try SystemSchedule.authorize(command(for: plan, replacing: current))
         let actual = try read()
-        guard actual?.plan == plan else { throw ScheduleError.message("系统未确认间隔计划修改。") }
+        guard actual?.plan == plan, plan == nil || actual?.usesCurrentWorker == true else {
+            throw ScheduleError.message("系统未确认间隔计划修改。")
+        }
         return actual
     }
 
@@ -147,19 +152,32 @@ struct IntervalSchedule: Equatable, Sendable {
         restart_owner=local.restart-scheduler.interval.restart
         wake_owner=local.restart-scheduler.interval.wake
 
-        output=$(/usr/bin/pmset -g sched) || exit 1
-        events=$(/usr/bin/printf '%s\n' "$output" | /usr/bin/awk -v restart="$restart_owner" -v wake="$wake_owner" '
-            $3 == "at" && $6 == "by" {
-                owner=$7; gsub(/\047/, "", owner)
-                if (($2 == "restart" && owner == restart) || ($2 == "wake" && owner == wake))
-                    print $2, $4, $5, owner
-            }') || exit 1
+        read_events() {
+            output=$(/usr/bin/pmset -g sched) || return 1
+            /usr/bin/printf '%s\n' "$output" | /usr/bin/awk -v restart="$restart_owner" -v wake="$wake_owner" '
+                $3 == "at" && $6 == "by" {
+                    owner=$7; gsub(/\047/, "", owner)
+                    if (($2 == "restart" && owner == restart) || ($2 == "wake" && owner == wake)) {
+                        if (split($4, date, "/") == 3)
+                            printf "%s %02d/%02d/%02d %s %s\n", $2, date[1], date[2], date[3] % 100, $5, owner
+                    }
+                }'
+        }
+
+        cancel_event() {
+            /usr/bin/pmset schedule cancel "$1" "$2 $3" "$4" 2>/dev/null && return 0
+            # Some macOS versions remove every duplicate with the first cancellation.
+            remaining=$(read_events) || return 1
+            ! /usr/bin/printf '%s\n' "$remaining" | /usr/bin/grep -Fxq "$1 $2 $3 $4"
+        }
+
+        events=$(read_events) || exit 1
 
         if [ "${1-}" = clear ]; then
             [ -z "$events" ] && exit 0
             failed=0
             while read -r kind day time owner; do
-                /usr/bin/pmset schedule cancel "$kind" "$day $time" "$owner" || failed=1
+                cancel_event "$kind" "$day" "$time" "$owner" || failed=1
             done <<EVENTS
         $events
         EVENTS
@@ -206,7 +224,7 @@ struct IntervalSchedule: Equatable, Sendable {
                 /usr/bin/printf '%s\n' "$desired" | /usr/bin/grep -Fxq "$kind $day $time $owner" && continue
                 epoch=$(/bin/date -j -f '%m/%d/%y %H:%M:%S' "$day $time" +%s) || { failed=1; continue; }
                 [ "$epoch" -gt "$((now + 90))" ] || continue
-                /usr/bin/pmset schedule cancel "$kind" "$day $time" "$owner" || failed=1
+                cancel_event "$kind" "$day" "$time" "$owner" || failed=1
             done <<EVENTS
         $events
         EVENTS

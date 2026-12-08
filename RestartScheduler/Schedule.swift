@@ -55,6 +55,20 @@ struct RestartRule: Equatable {
     var title: String { "\(days.title) \(time)" }
     var arguments: [String] { ["restart", days.rawValue, time + ":00"] }
 
+    func next(after now: Date, calendar: Calendar = .current) -> Date? {
+        var candidate = now
+        let clock = DateComponents(hour: hour, minute: minute, second: 0)
+        for _ in 0..<8 {
+            guard let date = calendar.nextDate(after: candidate, matching: clock,
+                                               matchingPolicy: .nextTimePreservingSmallerComponents) else {
+                return nil
+            }
+            if days.includes(weekday: calendar.component(.weekday, from: date)) { return date }
+            candidate = date
+        }
+        return nil
+    }
+
     var wake: PowerEvent {
         let minutes = hour * 60 + minute - 1
         return PowerEvent(type: "wake", days: minutes < 0 ? days.previousDays : days.rawValue,
@@ -77,10 +91,12 @@ struct PowerSchedule: Equatable {
     let lines: [String]
     let powerOn: PowerEvent?
     let usesStoredWakeDays: Bool
+    let scheduledRestarts: [ScheduledRestart]
 
     init(output: String, storedPowerOn: PowerEvent? = nil) {
         let lines = output.components(separatedBy: .newlines)
             .map { $0.trimmingCharacters(in: .whitespaces) }
+        scheduledRestarts = Self.readScheduledRestarts(from: lines)
         if let start = lines.firstIndex(of: "Repeating power events:") {
             self.lines = Array(lines.dropFirst(start + 1)
                 .prefix { $0 != "Scheduled power events:" }.filter { !$0.isEmpty })
@@ -94,6 +110,42 @@ struct PowerSchedule: Equatable {
         }
         usesStoredWakeDays = wakeLine?.lowercased().hasSuffix(" some days") == true
         powerOn = wakeLine.flatMap { Self.event(from: $0, fallback: storedPowerOn) }
+    }
+
+    struct ScheduledRestart: Equatable {
+        let date: Date
+        let owner: String
+    }
+
+    func nextRestart(after now: Date, intervalActive: Bool) -> Date? {
+        let future = scheduledRestarts.filter { $0.date > now }
+        var dates: [Date] = []
+        if intervalActive,
+           let next = future.filter({ $0.owner == IntervalSchedule.label + ".restart" }).map(\.date).min() {
+            dates.append(next)
+        }
+        if restart, let next = future.filter({ $0.owner == "Repeating" }).map(\.date).min()
+            ?? restartRule?.next(after: now) {
+            dates.append(next)
+        }
+        return dates.min()
+    }
+
+    private static func readScheduledRestarts(from lines: [String]) -> [ScheduledRestart] {
+        guard let start = lines.firstIndex(of: "Scheduled power events:") else { return [] }
+        let formatter = DateFormatter()
+        formatter.locale = Locale(identifier: "en_US_POSIX")
+        formatter.calendar = Calendar(identifier: .gregorian)
+        formatter.isLenient = false
+        return lines.dropFirst(start + 1).compactMap { line in
+            let columns = line.split(whereSeparator: \.isWhitespace)
+            guard columns.count >= 7, columns[1] == "restart", columns[2] == "at", columns[5] == "by",
+                  let year = columns[3].split(separator: "/").last else { return nil }
+            formatter.dateFormat = year.count == 4 ? "MM/dd/yyyy HH:mm:ss" : "MM/dd/yy HH:mm:ss"
+            guard let date = formatter.date(from: "\(columns[3]) \(columns[4])") else { return nil }
+            let owner = columns[6].trimmingCharacters(in: CharacterSet(charactersIn: "'"))
+            return ScheduledRestart(date: date, owner: owner)
+        }
     }
 
     var restart: Bool { lines.contains { $0.hasPrefix("restart at ") } }
