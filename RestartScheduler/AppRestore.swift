@@ -6,6 +6,23 @@ enum AppRestoreService {
     static let identifier = "local.restart-scheduler.restore"
     static var agent: SMAppService { .agent(plistName: identifier + ".plist") }
 
+    static func runningPID() -> pid_t? {
+        let jobList = Process()
+        let output = Pipe()
+        jobList.executableURL = URL(fileURLWithPath: "/bin/launchctl")
+        jobList.arguments = ["list"]
+        jobList.standardOutput = output
+        guard (try? jobList.run()) != nil else { return nil }
+        let listing = String(decoding: output.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self)
+        jobList.waitUntilExit()
+        guard jobList.terminationStatus == 0 else { return nil }
+        for line in listing.split(whereSeparator: \.isNewline) {
+            let columns = line.split(whereSeparator: \.isWhitespace)
+            if columns.count == 3, columns[2] == identifier { return pid_t(columns[0]) }
+        }
+        return nil
+    }
+
     static var snapshotURL: URL {
         FileManager.default.homeDirectoryForCurrentUser
             .appendingPathComponent("Library/Application Support/RestartScheduler/app-snapshot.plist")

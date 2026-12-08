@@ -14,7 +14,7 @@ struct RestartSchedulerEntry {
         default:
             let menuOnly = CommandLine.arguments.dropFirst().first == LoginStartup.menuOnlyArgument
             let application = NSApplication.shared
-            application.setActivationPolicy(menuOnly ? .accessory : .regular)
+            application.setActivationPolicy(.accessory)
             let controller = RestartApplicationController(menuOnly: menuOnly)
             application.delegate = controller
             withExtendedLifetime(controller) { application.run() }
@@ -34,10 +34,22 @@ enum LoginStartup {
 
     @MainActor
     static func launch() {
+        if let identifier = Bundle.main.bundleIdentifier {
+            let recoveryPID = AppRestoreService.runningPID()
+            let running = NSRunningApplication.runningApplications(withBundleIdentifier: identifier)
+            if running.contains(where: {
+                $0.processIdentifier != ProcessInfo.processInfo.processIdentifier
+                    && $0.processIdentifier != recoveryPID && !$0.isTerminated
+            }) {
+                exit(EXIT_SUCCESS)
+            }
+        }
         let configuration = NSWorkspace.OpenConfiguration()
         configuration.arguments = [menuOnlyArgument]
         configuration.activates = false
         configuration.addsToRecentItems = false
+        // The recovery agent shares the bundle identifier but cannot display a menu bar item.
+        configuration.createsNewApplicationInstance = true
         NSWorkspace.shared.openApplication(at: Bundle.main.bundleURL, configuration: configuration) { _, error in
             if let error {
                 NSLog("定时重启：登录时启动失败。%@", error.localizedDescription)
@@ -50,7 +62,7 @@ enum LoginStartup {
 }
 
 @MainActor
-final class RestartApplicationController: NSObject, NSApplicationDelegate, NSWindowDelegate {
+final class RestartApplicationController: NSObject, NSApplicationDelegate {
     private let menuOnly: Bool
     private var statusItem: NSStatusItem?
     private var scheduleWindow: NSWindow?
@@ -61,7 +73,6 @@ final class RestartApplicationController: NSObject, NSApplicationDelegate, NSWin
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         NSApp.disableRelaunchOnLogin()
-        updateDockIcon()
         installMainMenu()
         DispatchQueue.main.async { [self] in
             installStatusItem()
@@ -75,17 +86,6 @@ final class RestartApplicationController: NSObject, NSApplicationDelegate, NSWin
     }
 
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { false }
-
-    func windowWillClose(_ notification: Notification) {
-        if menuOnly { NSApp.setActivationPolicy(.accessory) }
-    }
-
-    private func updateDockIcon() {
-        if let artwork = AppArtwork.image {
-            NSApp.applicationIconImage = artwork
-            NSApp.dockTile.display()
-        }
-    }
 
     private func installMainMenu() {
         let mainMenu = NSMenu()
@@ -136,20 +136,17 @@ final class RestartApplicationController: NSObject, NSApplicationDelegate, NSWin
     }
 
     @objc private func showSchedule() {
-        NSApp.setActivationPolicy(.regular)
-        updateDockIcon()
         if scheduleWindow == nil {
             let content = NSHostingController(rootView: ScheduleView())
             let window = NSWindow(contentViewController: content)
             window.title = "定时重启"
             window.styleMask = [.titled, .closable, .miniaturizable]
             window.isReleasedWhenClosed = false
-            window.delegate = self
             window.center()
             scheduleWindow = window
         }
-        scheduleWindow?.makeKeyAndOrderFront(nil)
         NSApp.activate()
+        scheduleWindow?.makeKeyAndOrderFront(nil)
     }
 }
 
