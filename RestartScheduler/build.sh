@@ -12,8 +12,10 @@ cp "$source_dir/Info.plist" "$bundle/Contents/Info.plist"
 cp "$source_dir/local.restart-scheduler.restore.plist" "$bundle/Contents/Library/LaunchAgents/"
 cp "$source_dir/local.restart-scheduler.login.plist" "$bundle/Contents/Library/LaunchAgents/"
 app_icon="$bundle/Contents/Resources/AppIcon.png"
-# Trim the artwork's transparent margin to match the visible size of adjacent Dock icons.
-/usr/bin/sips -c 990 990 "$source_dir/AppIcon.png" --out "$build_dir/AppIcon-cropped.png" >/dev/null
+# This crop maps the original blue tile to the legacy macOS grid:
+# an 824 × 824 pixel silhouette centered on a transparent 1024 × 1024 canvas.
+/usr/bin/sips -c 975 987 --cropOffset 27 16 "$source_dir/AppIcon.png" \
+    --out "$build_dir/AppIcon-cropped.png" >/dev/null
 /usr/bin/sips -z 1024 1024 "$build_dir/AppIcon-cropped.png" --out "$app_icon" >/dev/null
 
 for size in 16 32 128 256 512; do
