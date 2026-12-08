@@ -10,6 +10,8 @@ iconset="$build_dir/AppIcon.iconset"
 mkdir -p "$bundle/Contents/MacOS" "$bundle/Contents/Library/LaunchAgents" "$bundle/Contents/Resources" "$iconset"
 cp "$source_dir/Info.plist" "$bundle/Contents/Info.plist"
 cp "$source_dir/local.restart-scheduler.restore.plist" "$bundle/Contents/Library/LaunchAgents/"
+cp "$source_dir/local.restart-scheduler.login.plist" "$bundle/Contents/Library/LaunchAgents/"
+cp "$source_dir/AppIcon.png" "$bundle/Contents/Resources/"
 
 for size in 16 32 128 256 512; do
     /usr/bin/sips -z "$size" "$size" "$source_dir/AppIcon.png" \

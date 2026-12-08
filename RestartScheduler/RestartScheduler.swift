@@ -6,42 +6,121 @@ import SwiftUI
 struct RestartSchedulerEntry {
     @MainActor
     static func main() {
-        if CommandLine.arguments.dropFirst().first == "--restore-agent" {
+        switch CommandLine.arguments.dropFirst().first {
+        case "--restore-agent":
             AppRestoreAgent.run()
-        } else {
-            RestartSchedulerApp.main()
+        case "--launch-at-login":
+            LoginStartup.launch()
+        default:
+            let menuOnly = CommandLine.arguments.dropFirst().first == LoginStartup.menuOnlyArgument
+            let application = NSApplication.shared
+            application.setActivationPolicy(menuOnly ? .accessory : .regular)
+            let controller = RestartApplicationController(menuOnly: menuOnly)
+            application.delegate = controller
+            withExtendedLifetime(controller) { application.run() }
         }
-    }
-}
-
-struct RestartSchedulerApp: App {
-    @NSApplicationDelegateAdaptor(RestartStatusItem.self) private var statusItem
-
-    var body: some Scene {
-        Window("定时重启", id: "schedule") {
-            ScheduleView(statusItem: statusItem)
-        }
-        .windowResizability(.contentSize)
-        .defaultPosition(.center)
-        .commands { CommandGroup(replacing: .newItem) {} }
     }
 }
 
 @MainActor
-final class RestartStatusItem: NSObject, NSApplicationDelegate {
-    private var openSchedule: (() -> Void)?
-    private var item: NSStatusItem?
+enum AppArtwork {
+    static let image = Bundle.main.url(forResource: "AppIcon", withExtension: "png")
+        .flatMap(NSImage.init(contentsOf:))
+}
 
-    func install(openSchedule: @escaping () -> Void) {
-        self.openSchedule = openSchedule
-        guard item == nil else { return }
-        let statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
-        statusItem.autosaveName = "RestartScheduler"
+enum LoginStartup {
+    static let menuOnlyArgument = "--menu-bar-only"
+    static var agent: SMAppService { .agent(plistName: "local.restart-scheduler.login.plist") }
+
+    @MainActor
+    static func launch() {
+        let configuration = NSWorkspace.OpenConfiguration()
+        configuration.arguments = [menuOnlyArgument]
+        configuration.activates = false
+        configuration.addsToRecentItems = false
+        NSWorkspace.shared.openApplication(at: Bundle.main.bundleURL, configuration: configuration) { _, error in
+            if let error {
+                NSLog("定时重启：登录时启动失败。%@", error.localizedDescription)
+                exit(EXIT_FAILURE)
+            }
+            exit(EXIT_SUCCESS)
+        }
+        dispatchMain()
+    }
+}
+
+@MainActor
+final class RestartApplicationController: NSObject, NSApplicationDelegate, NSWindowDelegate {
+    private let menuOnly: Bool
+    private var statusItem: NSStatusItem?
+    private var scheduleWindow: NSWindow?
+
+    init(menuOnly: Bool) {
+        self.menuOnly = menuOnly
+    }
+
+    func applicationDidFinishLaunching(_ notification: Notification) {
+        NSApp.disableRelaunchOnLogin()
+        updateDockIcon()
+        installMainMenu()
+        DispatchQueue.main.async { [self] in
+            installStatusItem()
+            if !menuOnly { showSchedule() }
+        }
+    }
+
+    func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows: Bool) -> Bool {
+        showSchedule()
+        return false
+    }
+
+    func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { false }
+
+    func windowWillClose(_ notification: Notification) {
+        if menuOnly { NSApp.setActivationPolicy(.accessory) }
+    }
+
+    private func updateDockIcon() {
+        if let artwork = AppArtwork.image {
+            NSApp.applicationIconImage = artwork
+            NSApp.dockTile.display()
+        }
+    }
+
+    private func installMainMenu() {
+        let mainMenu = NSMenu()
+        let applicationItem = NSMenuItem()
+        let applicationMenu = NSMenu()
+        applicationMenu.addItem(withTitle: "退出定时重启", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
+        applicationItem.submenu = applicationMenu
+        mainMenu.addItem(applicationItem)
+
+        let editItem = NSMenuItem()
+        let editMenu = NSMenu(title: "编辑")
+        for (title, action, key) in [
+            ("剪切", #selector(NSText.cut(_:)), "x"), ("复制", #selector(NSText.copy(_:)), "c"),
+            ("粘贴", #selector(NSText.paste(_:)), "v"), ("全选", #selector(NSText.selectAll(_:)), "a")
+        ] {
+            editMenu.addItem(withTitle: title, action: action, keyEquivalent: key)
+        }
+        editItem.submenu = editMenu
+        mainMenu.addItem(editItem)
+
+        let windowItem = NSMenuItem()
+        let windowMenu = NSMenu(title: "窗口")
+        windowMenu.addItem(withTitle: "关闭窗口", action: #selector(NSWindow.performClose(_:)), keyEquivalent: "w")
+        windowItem.submenu = windowMenu
+        mainMenu.addItem(windowItem)
+        NSApp.mainMenu = mainMenu
+    }
+
+    private func installStatusItem() {
+        let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
         let symbol = NSImage(systemSymbolName: "clock.arrow.circlepath", accessibilityDescription: "定时重启菜单")
         symbol?.isTemplate = true
-        statusItem.button?.image = symbol
-        statusItem.button?.toolTip = "定时重启"
-        statusItem.button?.setAccessibilityLabel("定时重启菜单")
+        item.button?.image = symbol
+        item.button?.toolTip = "定时重启"
+        item.button?.setAccessibilityLabel("定时重启菜单")
 
         let menu = NSMenu()
         let open = NSMenuItem(title: "打开定时重启…", action: #selector(showSchedule), keyEquivalent: "")
@@ -49,18 +128,28 @@ final class RestartStatusItem: NSObject, NSApplicationDelegate {
         menu.addItem(open)
         menu.addItem(.separator())
         let quit = NSMenuItem(title: "退出定时重启", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "")
-        quit.target = NSApplication.shared
+        quit.target = NSApp
         menu.addItem(quit)
-        statusItem.menu = menu
-        statusItem.isVisible = true
-        item = statusItem
+        item.menu = menu
+        item.isVisible = true
+        statusItem = item
     }
 
-    func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { false }
-
     @objc private func showSchedule() {
-        openSchedule?()
-        NSApplication.shared.activate()
+        NSApp.setActivationPolicy(.regular)
+        updateDockIcon()
+        if scheduleWindow == nil {
+            let content = NSHostingController(rootView: ScheduleView())
+            let window = NSWindow(contentViewController: content)
+            window.title = "定时重启"
+            window.styleMask = [.titled, .closable, .miniaturizable]
+            window.isReleasedWhenClosed = false
+            window.delegate = self
+            window.center()
+            scheduleWindow = window
+        }
+        scheduleWindow?.makeKeyAndOrderFront(nil)
+        NSApp.activate()
     }
 }
 
@@ -72,6 +161,8 @@ final class ScheduleModel: ObservableObject {
     @Published private(set) var message: String?
     @Published private(set) var restoreStatus = AppRestoreService.agent.status
     @Published private(set) var restoreMessage: String?
+    @Published private(set) var loginStatus = LoginStartup.agent.status
+    @Published private(set) var loginMessage: String?
     @Published var days: RepeatDays {
         didSet { UserDefaults.standard.set(days.rawValue, forKey: "selectedDays") }
     }
@@ -166,6 +257,7 @@ final class ScheduleModel: ObservableObject {
 
     func refresh() async {
         restoreStatus = AppRestoreService.agent.status
+        loginStatus = LoginStartup.agent.status
         guard !busy else { return }
         busy = true
         defer { busy = false }
@@ -186,6 +278,26 @@ final class ScheduleModel: ObservableObject {
 
     var restoreRequested: Bool {
         restoreStatus == .enabled || restoreStatus == .requiresApproval
+    }
+
+    var loginRequested: Bool {
+        loginStatus == .enabled || loginStatus == .requiresApproval
+    }
+
+    func setLoginStartup(_ enabled: Bool) {
+        let service = LoginStartup.agent
+        loginMessage = nil
+        defer { loginStatus = service.status }
+        do {
+            if enabled {
+                try service.register()
+            } else {
+                try service.unregister()
+            }
+        } catch {
+            if enabled, service.status == .requiresApproval { return }
+            loginMessage = "无法更新登录启动设置。\(error.localizedDescription)"
+        }
     }
 
     func setRestore(_ enable: Bool) {
@@ -274,10 +386,7 @@ final class ScheduleModel: ObservableObject {
 }
 
 struct ScheduleView: View {
-    let statusItem: RestartStatusItem
     @StateObject private var model = ScheduleModel()
-    @Environment(\.openWindow) private var openWindow
-    @Environment(\.scenePhase) private var scenePhase
 
     private var editable: Bool {
         !model.busy && model.system != nil && model.system?.conflict == nil
@@ -292,7 +401,7 @@ struct ScheduleView: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 20) {
             HStack(spacing: 13) {
-                Image(nsImage: NSApplication.shared.applicationIconImage)
+                Image(nsImage: AppArtwork.image ?? NSApp.applicationIconImage)
                     .resizable()
                     .interpolation(.high)
                     .frame(width: 58, height: 58)
@@ -436,7 +545,27 @@ struct ScheduleView: View {
                 .padding(.horizontal, 14)
                 .padding(.vertical, 10)
 
-                if model.restoreStatus == .requiresApproval {
+                Divider().padding(.horizontal, 14)
+
+                HStack(spacing: 12) {
+                    VStack(alignment: .leading, spacing: 4) {
+                        Text("登录时自动启动")
+                        Text("登录后直接在菜单栏运行")
+                            .font(.callout)
+                            .foregroundStyle(.secondary)
+                    }
+                    Spacer()
+                    Toggle("登录时自动启动", isOn: Binding(
+                        get: { model.loginRequested },
+                        set: { model.setLoginStartup($0) }
+                    ))
+                    .toggleStyle(.switch)
+                    .labelsHidden()
+                }
+                .padding(.horizontal, 14)
+                .padding(.vertical, 10)
+
+                if model.restoreStatus == .requiresApproval || model.loginStatus == .requiresApproval {
                     HStack {
                         Text("需要在系统设置中允许后台运行")
                             .font(.callout)
@@ -467,6 +596,12 @@ struct ScheduleView: View {
                     .foregroundStyle(.secondary)
                     .textSelection(.enabled)
             }
+            if let message = model.loginMessage {
+                Label(message, systemImage: "info.circle")
+                    .font(.callout)
+                    .foregroundStyle(.secondary)
+                    .textSelection(.enabled)
+            }
 
             HStack(alignment: .top, spacing: 12) {
                 Text("退出应用后计划仍然有效。重启时需要保持登录，未保存的文稿可能阻止重启。")
@@ -481,10 +616,9 @@ struct ScheduleView: View {
         }
         .padding(22)
         .frame(width: 420)
-        .onAppear { statusItem.install { [openWindow] in openWindow(id: "schedule") } }
         .task { await model.refresh() }
-        .onChange(of: scenePhase) {
-            if scenePhase == .active { Task { await model.refresh() } }
+        .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
+            Task { await model.refresh() }
         }
     }
 }
