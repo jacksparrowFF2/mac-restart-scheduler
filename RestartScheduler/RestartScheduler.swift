@@ -15,13 +15,52 @@ struct RestartSchedulerEntry {
 }
 
 struct RestartSchedulerApp: App {
+    @NSApplicationDelegateAdaptor(RestartStatusItem.self) private var statusItem
+
     var body: some Scene {
         Window("定时重启", id: "schedule") {
-            ScheduleView()
+            ScheduleView(statusItem: statusItem)
         }
         .windowResizability(.contentSize)
         .defaultPosition(.center)
         .commands { CommandGroup(replacing: .newItem) {} }
+    }
+}
+
+@MainActor
+final class RestartStatusItem: NSObject, NSApplicationDelegate {
+    private var openSchedule: (() -> Void)?
+    private var item: NSStatusItem?
+
+    func install(openSchedule: @escaping () -> Void) {
+        self.openSchedule = openSchedule
+        guard item == nil else { return }
+        let statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
+        statusItem.autosaveName = "RestartScheduler"
+        let symbol = NSImage(systemSymbolName: "clock.arrow.circlepath", accessibilityDescription: "定时重启菜单")
+        symbol?.isTemplate = true
+        statusItem.button?.image = symbol
+        statusItem.button?.toolTip = "定时重启"
+        statusItem.button?.setAccessibilityLabel("定时重启菜单")
+
+        let menu = NSMenu()
+        let open = NSMenuItem(title: "打开定时重启…", action: #selector(showSchedule), keyEquivalent: "")
+        open.target = self
+        menu.addItem(open)
+        menu.addItem(.separator())
+        let quit = NSMenuItem(title: "退出定时重启", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "")
+        quit.target = NSApplication.shared
+        menu.addItem(quit)
+        statusItem.menu = menu
+        statusItem.isVisible = true
+        item = statusItem
+    }
+
+    func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { false }
+
+    @objc private func showSchedule() {
+        openSchedule?()
+        NSApplication.shared.activate()
     }
 }
 
@@ -235,7 +274,9 @@ final class ScheduleModel: ObservableObject {
 }
 
 struct ScheduleView: View {
+    let statusItem: RestartStatusItem
     @StateObject private var model = ScheduleModel()
+    @Environment(\.openWindow) private var openWindow
     @Environment(\.scenePhase) private var scenePhase
 
     private var editable: Bool {
@@ -251,11 +292,10 @@ struct ScheduleView: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 20) {
             HStack(spacing: 13) {
-                Image(systemName: "arrow.clockwise")
-                    .font(.system(size: 23, weight: .semibold))
-                    .foregroundStyle(.white)
-                    .frame(width: 46, height: 46)
-                    .background(.blue.gradient, in: RoundedRectangle(cornerRadius: 13))
+                Image(nsImage: NSApplication.shared.applicationIconImage)
+                    .resizable()
+                    .interpolation(.high)
+                    .frame(width: 58, height: 58)
                     .accessibilityHidden(true)
                 VStack(alignment: .leading, spacing: 3) {
                     Text("定时重启").font(.title2.bold())
@@ -441,6 +481,7 @@ struct ScheduleView: View {
         }
         .padding(22)
         .frame(width: 420)
+        .onAppear { statusItem.install { [openWindow] in openWindow(id: "schedule") } }
         .task { await model.refresh() }
         .onChange(of: scenePhase) {
             if scenePhase == .active { Task { await model.refresh() } }

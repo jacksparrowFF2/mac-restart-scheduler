@@ -6,9 +6,18 @@ output="${1:-$source_dir/../定时重启.app}"
 build_dir=$(mktemp -d "${TMPDIR:-/tmp}/restart-scheduler.XXXXXXXX")
 trap 'rm -rf "$build_dir"' EXIT
 bundle="$build_dir/定时重启.app"
-mkdir -p "$bundle/Contents/MacOS" "$bundle/Contents/Library/LaunchAgents"
+iconset="$build_dir/AppIcon.iconset"
+mkdir -p "$bundle/Contents/MacOS" "$bundle/Contents/Library/LaunchAgents" "$bundle/Contents/Resources" "$iconset"
 cp "$source_dir/Info.plist" "$bundle/Contents/Info.plist"
 cp "$source_dir/local.restart-scheduler.restore.plist" "$bundle/Contents/Library/LaunchAgents/"
+
+for size in 16 32 128 256 512; do
+    /usr/bin/sips -z "$size" "$size" "$source_dir/AppIcon.png" \
+        --out "$iconset/icon_${size}x${size}.png" >/dev/null
+    /usr/bin/sips -z "$((size * 2))" "$((size * 2))" "$source_dir/AppIcon.png" \
+        --out "$iconset/icon_${size}x${size}@2x.png" >/dev/null
+done
+/usr/bin/iconutil -c icns "$iconset" -o "$bundle/Contents/Resources/AppIcon.icns"
 
 for architecture in arm64 x86_64; do
     xcrun swiftc -O -target "$architecture-apple-macos14.0" \
