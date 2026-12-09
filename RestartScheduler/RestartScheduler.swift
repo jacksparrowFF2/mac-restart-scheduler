@@ -30,13 +30,14 @@ enum AppArtwork {
 
 enum LoginStartup {
     static let menuOnlyArgument = "--menu-bar-only"
-    static var agent: SMAppService { .agent(plistName: "local.restart-scheduler.login.plist") }
+    static let agent = UserLaunchAgent(legacyBundledLabel: "local.restart-scheduler.login",
+                                       argument: "--launch-at-login")
 
     @MainActor
     static func launch() {
         if let identifier = Bundle.main.bundleIdentifier {
-            let recoveryPID = AppRestoreService.runningPID()
             let running = NSRunningApplication.runningApplications(withBundleIdentifier: identifier)
+            let recoveryPID = AppRestoreService.runningPID()
             if running.contains(where: {
                 $0.processIdentifier != ProcessInfo.processInfo.processIdentifier
                     && $0.processIdentifier != recoveryPID && !$0.isTerminated
@@ -81,6 +82,7 @@ final class RestartApplicationController: NSObject, NSApplicationDelegate, NSMen
         installMainMenu()
         DispatchQueue.main.async { [self] in
             installStatusItem()
+            model.migrateBackgroundServices()
             if !menuOnly { showSchedule() }
             if menuOnly { Task { await model.refresh() } }
         }
@@ -357,6 +359,15 @@ final class ScheduleModel: ObservableObject {
 
     var restoreRequested: Bool {
         restoreStatus == .enabled || restoreStatus == .requiresApproval
+    }
+
+    func migrateBackgroundServices() {
+        do { try AppRestoreService.agent.migrateIfEnabled() }
+        catch { restoreMessage = "无法修复旧版应用恢复服务。\(error.localizedDescription)" }
+        do { try LoginStartup.agent.migrateIfEnabled() }
+        catch { loginMessage = "无法修复旧版登录启动服务。\(error.localizedDescription)" }
+        restoreStatus = AppRestoreService.agent.status
+        loginStatus = LoginStartup.agent.status
     }
 
     var loginRequested: Bool {
